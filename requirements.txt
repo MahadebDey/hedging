@@ -1,0 +1,4 @@
+streamlit
+NorenRestApiPy
+pyotp
+requests
