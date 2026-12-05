@@ -1,6 +1,7 @@
 import streamlit as st
 import pyotp
 import time
+import hashlib
 
 st.set_page_config(page_title="Nifty Spread Trader", layout="wide")
 st.title("⚡ Nifty Spread Executor (Live + Virtual)")
@@ -19,7 +20,7 @@ class ShoonyaApiPy(NorenApi if API_OK else object):
                               websocket='wss://api.shoonya.com/NorenWClientWSTP/')
 
 # Session States
-for key, val in [('api', None), ('v_bal', 100000.0), ('positions', []), ('logs', [])]:
+for key, val in [('api', None), ('v_bal', 100000.0), ('positions', []), ('logs', []), ('login_msg', '')]:
     if key not in st.session_state:
         st.session_state[key] = val
 
@@ -35,25 +36,47 @@ if mode == "🟡 Virtual (Paper Money)":
         st.rerun()
 
 st.sidebar.header("2. Shoonya Login")
-uid = st.sidebar.text_input("User ID")
-pwd = st.sidebar.text_input("Password", type="password")
-totp_k = st.sidebar.text_input("TOTP Secret Key", type="password")
-vc = st.sidebar.text_input("Vendor Code")
-akey = st.sidebar.text_input("API Key", type="password")
+uid = st.sidebar.text_input("User ID (Bina _U ke)").strip()
+pwd = st.sidebar.text_input("Password", type="password").strip()
+totp_k = st.sidebar.text_input("TOTP Secret Key", type="password").strip()
+vc = st.sidebar.text_input("Vendor Code (UserID_U)").strip()
+akey = st.sidebar.text_input("API Key (Secret Code)", type="password").strip()
 
-if st.sidebar.button("Login"):
-    if API_OK:
+if st.sidebar.button("Login", type="primary"):
+    if not API_OK:
+        st.session_state.login_msg = "❌ NorenRestApiPy library load nahi hui."
+    elif not uid or not pwd or not totp_k or not vc or not akey:
+        st.session_state.login_msg = "⚠️ Saare 5 boxes bharna zaroori hai!"
+    else:
         try:
             api = ShoonyaApiPy()
-            res = api.login(userid=uid, password=pwd, twoFA=pyotp.TOTP(totp_k).now(),
-                            vendor_code=vc, api_secret=akey, imei='abc1234')
+            clean_totp_key = totp_k.replace(" ", "").upper()
+            current_otp = pyotp.TOTP(clean_totp_key).now()
+            
+            res = api.login(
+                userid=uid,
+                password=pwd,
+                twoFA=current_otp,
+                vendor_code=vc,
+                api_secret=akey,
+                imei='abc1234'
+            )
             if res and res.get('stat') == 'Ok':
                 st.session_state.api = api
-                st.sidebar.success("✅ Login Successful!")
+                st.session_state.login_msg = f"✅ Login Successful! Welcome {res.get('uname', uid)}"
             else:
-                st.sidebar.error(f"Failed: {res}")
+                st.session_state.login_msg = f"❌ Shoonya Reject: {res}"
         except Exception as e:
-            st.sidebar.error(f"Error: {e}")
+            st.session_state.login_msg = f"❌ Error: {str(e)}"
+
+# Status display in BOTH Sidebar and Main Screen
+if st.session_state.login_msg:
+    if "✅" in st.session_state.login_msg:
+        st.sidebar.success(st.session_state.login_msg)
+        st.success(st.session_state.login_msg)
+    else:
+        st.sidebar.error(st.session_state.login_msg)
+        st.error(st.session_state.login_msg)
 
 # Main UI
 c1, c2, c3 = st.columns(3)
