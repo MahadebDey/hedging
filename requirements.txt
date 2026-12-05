@@ -1,4 +1,5 @@
 streamlit
 NorenRestApiPy
 pyotp
-requests
+websocket-client
+pycryptodome
