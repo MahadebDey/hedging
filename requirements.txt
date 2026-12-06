@@ -3,3 +3,5 @@ NorenRestApiPy
 pyotp
 websocket-client
 pycryptodome
+pandas
+requests
