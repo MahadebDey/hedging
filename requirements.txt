@@ -5,3 +5,4 @@ websocket-client
 pycryptodome
 pandas
 requests
+yfinance
