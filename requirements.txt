@@ -1,8 +1,5 @@
 streamlit
-NorenRestApiPy
-pyotp
-websocket-client
-pycryptodome
+dhanhq
 pandas
-requests
 yfinance
+requests
