@@ -3,6 +3,9 @@ import pyotp
 import time
 import random
 import os
+import json
+import hashlib
+import requests
 import pandas as pd
 import yfinance as yf
 from datetime import datetime, timedelta
@@ -24,6 +27,43 @@ class ShoonyaApiPy(NorenApi if API_OK else object):
             NorenApi.__init__(self, host='https://api.shoonya.com/NorenWClientTP/',
                               websocket='wss://api.shoonya.com/NorenWClientWSTP/')
 
+def direct_shoonya_login(uid, pwd, totp_secret, vc, api_key):
+    """Shoonya QuickAuth Direct REST Login (Bypasses old NorenRestApiPy blank response bug)"""
+    url = "https://api.shoonya.com/NorenWClientTP/QuickAuth"
+    pwd_hash = hashlib.sha256(pwd.encode('utf-8')).hexdigest()
+    app_key_raw = f"{uid}|{api_key}"
+    app_key_hash = hashlib.sha256(app_key_raw.encode('utf-8')).hexdigest()
+    otp = pyotp.TOTP(totp_secret.replace(" ", "").upper()).now()
+
+    payload_dict = {
+        "apkversion": "1.0.0",
+        "uid": uid,
+        "pwd": pwd_hash,
+        "factor2": otp,
+        "vc": vc,
+        "appkey": app_key_hash,
+        "imei": "abc1234",
+        "source": "API"
+    }
+    payload = f"jData={json.dumps(payload_dict)}"
+    headers = {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+    }
+    resp = requests.post(url, data=payload, headers=headers, timeout=10)
+    if not resp.text.strip():
+        return {"stat": "Not_Ok", "emsg": f"Empty response (HTTP {resp.status_code})"}
+    try:
+        res_json = resp.json()
+    except Exception:
+        return {"stat": "Not_Ok", "emsg": f"Raw Server Reply ({resp.status_code}): {resp.text[:150]}"}
+
+    if res_json.get("stat") == "Ok" and API_OK:
+        api = ShoonyaApiPy()
+        api.set_session(userid=uid, password=pwd, usertoken=res_json["susertoken"])
+        return {"stat": "Ok", "api": api, "uname": res_json.get("uname", uid)}
+    return res_json
+
 # --- PERSISTENT HISTORY HELPERS ---
 def load_history():
     if os.path.exists(HISTORY_FILE):
@@ -42,7 +82,6 @@ def save_trade_record(record):
         df_all = df_new
     df_all.to_csv(HISTORY_FILE, index=False)
 
-# Session States
 for key, val in [
     ('api', None),
     ('v_bal', 100000.0),
@@ -53,7 +92,6 @@ for key, val in [
     if key not in st.session_state:
         st.session_state[key] = val
 
-# --- AUTO CURRENT EXPIRY CALCULATOR ---
 def get_upcoming_expiry(target_weekday=3):
     today = datetime.now()
     days_ahead = (target_weekday - today.weekday()) % 7
@@ -62,7 +100,6 @@ def get_upcoming_expiry(target_weekday=3):
     next_exp = today + timedelta(days=days_ahead)
     return next_exp.strftime("%d%b%y").upper()
 
-# --- YAHOO FINANCE NIFTY 5-MIN DATA ---
 @st.cache_data(ttl=60)
 def fetch_yahoo_nifty_5m():
     try:
@@ -75,7 +112,7 @@ def fetch_yahoo_nifty_5m():
             return spot, ema3, ema9
     except Exception:
         pass
-    return 25700.0, 25700.0, 25700.0
+    return 25750.0, 25750.0, 25750.0
 
 # --- SIDEBAR ---
 st.sidebar.header("1. Trading Mode")
@@ -97,34 +134,34 @@ nifty_pe = st.sidebar.number_input("Nifty PE Ratio", min_value=10.0, max_value=4
 manual_pcr = st.sidebar.number_input("Current Nifty PCR", min_value=0.3, max_value=2.5, value=1.05, step=0.05)
 
 st.sidebar.markdown("---")
-st.sidebar.header("3. Shoonya Login (Optional)")
+st.sidebar.header("3. Shoonya Login")
 uid = st.sidebar.text_input("User ID (Bina _U ke)").strip()
 pwd = st.sidebar.text_input("Password", type="password").strip()
-totp_k = st.sidebar.text_input("TOTP Secret Key", type="password").strip()
+totp_k = st.sidebar.text_input("TOTP Secret Key (Poora 32-char code)", type="password").strip()
 vc = st.sidebar.text_input("Vendor Code (UserID_U)").strip()
 akey = st.sidebar.text_input("API Key (Secret Code)", type="password").strip()
 
-if st.sidebar.button("Login to Shoonya"):
-    if API_OK and uid and pwd and totp_k and vc and akey:
+if st.sidebar.button("Login to Shoonya", type="primary"):
+    if not uid or not pwd or not totp_k or not vc or not akey:
+        st.session_state.login_msg = "⚠️ Saare 5 boxes bharein!"
+    else:
         try:
-            api = ShoonyaApiPy()
-            current_otp = pyotp.TOTP(totp_k.replace(" ", "").upper()).now()
-            res = api.login(userid=uid, password=pwd, twoFA=current_otp,
-                            vendor_code=vc, api_secret=akey, imei='abc1234')
-            if res and res.get('stat') == 'Ok':
-                st.session_state.api = api
+            res = direct_shoonya_login(uid, pwd, totp_k, vc, akey)
+            if res.get("stat") == "Ok":
+                st.session_state.api = res["api"]
                 st.session_state.login_msg = f"✅ Login Successful! Welcome {res.get('uname', uid)}"
             else:
-                st.session_state.login_msg = f"❌ Shoonya Reject: {res}"
+                st.session_state.login_msg = f"❌ Login Failed: {res.get('emsg', res)}"
         except Exception as e:
             st.session_state.login_msg = f"❌ Error: {str(e)}"
-    else:
-        st.session_state.login_msg = "⚠️ Saare 5 boxes bharein!"
 
 if st.session_state.login_msg:
-    st.sidebar.info(st.session_state.login_msg)
+    if "✅" in st.session_state.login_msg:
+        st.sidebar.success(st.session_state.login_msg)
+    else:
+        st.sidebar.error(st.session_state.login_msg)
 
-# --- LAST CLOSED TRADE ALERT BANNER (STAYS VISIBLE) ---
+# --- LAST CLOSED TRADE ALERT BANNER ---
 if st.session_state.last_alert:
     alert_type, alert_text = st.session_state.last_alert
     if alert_type == "PROFIT":
@@ -261,7 +298,7 @@ if st.button("🚀 Execute Spread", type="primary", use_container_width=True):
                             })
                             st.rerun()
 
-# --- LIVE RUNNING POSITIONS WITH GREEN / RED P&L ---
+# --- LIVE RUNNING POSITIONS ---
 st.markdown("---")
 st.subheader("📊 Live Running Positions")
 auto_mon = st.toggle("🔄 Auto Target/SL Monitor (3s)", value=True)
@@ -270,7 +307,7 @@ open_pos = [p for p in st.session_state.positions if p['status'] == 'OPEN']
 if not open_pos:
     st.caption("Abhi koi active trade nahi chal raha hai.")
 
-for idx, p in enumerate(open_pos):
+for p in open_pos:
     if p['mode'] == "🟢 Virtual Trade (Bina Login)":
         p['b_curr'] = max(1.0, round(p['b_curr'] + random.uniform(-2.5, 2.5), 2))
         p['s_curr'] = max(2.0, round(p['s_curr'] + random.uniform(-4.0, 3.8), 2))
@@ -282,15 +319,10 @@ for idx, p in enumerate(open_pos):
 
     pnl = round(((cb - p['b_in']) + (p['s_in'] - cs)) * p['qty'], 2)
 
-    # Colour Box for Running P&L (+ Green / - Red)
     if pnl >= 0:
-        pnl_color = "#00C853"
-        bg_color = "rgba(0, 200, 83, 0.12)"
-        pnl_str = f"+₹{pnl:,.2f}"
+        pnl_color, bg_color, pnl_str = "#00C853", "rgba(0, 200, 83, 0.12)", f"+₹{pnl:,.2f}"
     else:
-        pnl_color = "#FF1744"
-        bg_color = "rgba(255, 23, 68, 0.12)"
-        pnl_str = f"-₹{abs(pnl):,.2f}"
+        pnl_color, bg_color, pnl_str = "#FF1744", "rgba(255, 23, 68, 0.12)", f"-₹{abs(pnl):,.2f}"
 
     st.markdown(
         f"""
@@ -310,18 +342,12 @@ for idx, p in enumerate(open_pos):
         unsafe_allow_html=True
     )
 
-    # Manual Exit Button + Auto Target/SL Check
     manual_exit = st.button(f"🛑 Manual Exit ({p['s_sym']})", key=f"exit_{p['id']}")
     hit_target = pnl >= p['target']
     hit_sl = pnl <= -p['sl']
 
     if hit_target or hit_sl or manual_exit:
-        if hit_target:
-            reason = "TARGET HIT 🎯"
-        elif hit_sl:
-            reason = "STOP LOSS HIT 🛑"
-        else:
-            reason = "MANUAL EXIT ✋"
+        reason = "TARGET HIT 🎯" if hit_target else ("STOP LOSS HIT 🛑" if hit_sl else "MANUAL EXIT ✋")
 
         if p['mode'] == "🔴 Main Live Trade (Real Money)" and st.session_state.api:
             st.session_state.api.place_order('B', 'M', 'NFO', p['s_sym'], p['qty'], 0, 'MKT', 0, retention='DAY')
@@ -357,15 +383,13 @@ if open_pos and auto_mon:
     time.sleep(3)
     st.rerun()
 
-# --- PERMANENT RECORD: VIRTUAL VS MAIN TRADE HISTORY ---
+# --- PERMANENT RECORD ---
 st.markdown("---")
 st.subheader("📜 Complete Trade Record (Virtual + Main Live History)")
 
 history_list = load_history()
 if history_list:
     df_hist = pd.DataFrame(history_list)
-
-    # Separate Totals for Virtual vs Main Live
     virt_pnl = df_hist[df_hist["Type"] == "Virtual"]["Net P&L (₹)"].sum()
     main_pnl = df_hist[df_hist["Type"] == "Main Live"]["Net P&L (₹)"].sum()
 
@@ -384,7 +408,6 @@ if history_list:
     )
     s3.metric("Total Closed Trades", len(df_hist))
 
-    # Color-coded styling function for table
     def color_pnl_cell(val):
         if isinstance(val, str):
             if val.startswith("+") or val == "PROFIT":
