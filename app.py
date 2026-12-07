@@ -1,68 +1,23 @@
 import streamlit as st
-import pyotp
 import time
 import random
 import os
-import json
-import hashlib
 import requests
 import pandas as pd
 import yfinance as yf
 from datetime import datetime, timedelta
 
-st.set_page_config(page_title="Nifty Spread Pro", layout="wide")
-st.title("⚡ Nifty Spread Executor (Live P&L + Permanent Trade Record)")
+st.set_page_config(page_title="Nifty Spread Pro (Dhan Cloud)", layout="wide")
+st.title("⚡ Nifty Spread Executor (Dhan API + Live P&L + Permanent Record)")
 
 HISTORY_FILE = "trade_history.csv"
 
 try:
-    from NorenRestApiPy.NorenApi import NorenApi
-    API_OK = True
-except Exception:
-    API_OK = False
-
-class ShoonyaApiPy(NorenApi if API_OK else object):
-    def __init__(self):
-        if API_OK:
-            NorenApi.__init__(self, host='https://api.shoonya.com/NorenWClientTP/',
-                              websocket='wss://api.shoonya.com/NorenWClientWSTP/')
-
-def direct_shoonya_login(uid, pwd, totp_secret, vc, api_key):
-    """Shoonya QuickAuth Direct REST Login (Bypasses old NorenRestApiPy blank response bug)"""
-    url = "https://api.shoonya.com/NorenWClientTP/QuickAuth"
-    pwd_hash = hashlib.sha256(pwd.encode('utf-8')).hexdigest()
-    app_key_raw = f"{uid}|{api_key}"
-    app_key_hash = hashlib.sha256(app_key_raw.encode('utf-8')).hexdigest()
-    otp = pyotp.TOTP(totp_secret.replace(" ", "").upper()).now()
-
-    payload_dict = {
-        "apkversion": "1.0.0",
-        "uid": uid,
-        "pwd": pwd_hash,
-        "factor2": otp,
-        "vc": vc,
-        "appkey": app_key_hash,
-        "imei": "abc1234",
-        "source": "API"
-    }
-    payload = f"jData={json.dumps(payload_dict)}"
-    headers = {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
-    }
-    resp = requests.post(url, data=payload, headers=headers, timeout=10)
-    if not resp.text.strip():
-        return {"stat": "Not_Ok", "emsg": f"Empty response (HTTP {resp.status_code})"}
-    try:
-        res_json = resp.json()
-    except Exception:
-        return {"stat": "Not_Ok", "emsg": f"Raw Server Reply ({resp.status_code}): {resp.text[:150]}"}
-
-    if res_json.get("stat") == "Ok" and API_OK:
-        api = ShoonyaApiPy()
-        api.set_session(userid=uid, password=pwd, usertoken=res_json["susertoken"])
-        return {"stat": "Ok", "api": api, "uname": res_json.get("uname", uid)}
-    return res_json
+    from dhanhq import dhanhq
+    DHAN_OK = True
+except Exception as e:
+    DHAN_OK = False
+    st.error(f"Dhan Library Error: {e}")
 
 # --- PERSISTENT HISTORY HELPERS ---
 def load_history():
@@ -82,8 +37,9 @@ def save_trade_record(record):
         df_all = df_new
     df_all.to_csv(HISTORY_FILE, index=False)
 
+# Session States
 for key, val in [
-    ('api', None),
+    ('dhan', None),
     ('v_bal', 100000.0),
     ('positions', []),
     ('login_msg', ''),
@@ -91,6 +47,53 @@ for key, val in [
 ]:
     if key not in st.session_state:
         st.session_state[key] = val
+
+# --- DHAN SCRIP MASTER LOADER ---
+@st.cache_data(ttl=3600)
+def load_dhan_nifty_options():
+    url = "https://images.dhan.co/api-data/api-scrip-master.csv"
+    try:
+        use_cols = [
+            "SEM_EXM_EXCH_ID", "SEM_SMST_SECURITY_ID",
+            "SEM_INSTRUMENT_NAME", "SEM_TRADING_SYMBOL",
+            "SEM_EXPIRY_DATE", "SEM_STRIKE_PRICE", "SEM_OPTION_TYPE"
+        ]
+        df = pd.read_csv(url, usecols=use_cols, low_memory=False)
+        nifty_opt = df[
+            (df["SEM_EXM_EXCH_ID"] == "NSE") &
+            (df["SEM_INSTRUMENT_NAME"] == "OPTIDX") &
+            (df["SEM_TRADING_SYMBOL"].str.startswith("NIFTY-", na=False))
+        ].copy()
+        nifty_opt["EXP_DDMMMYY"] = pd.to_datetime(nifty_opt["SEM_EXPIRY_DATE"]).dt.strftime("%d%b%y").str.upper()
+        nifty_opt["STRIKE_INT"] = nifty_opt["SEM_STRIKE_PRICE"].astype(float).astype(int)
+        return nifty_opt
+    except Exception:
+        return pd.DataFrame()
+
+def get_dhan_security_id(df_scrip, exp_ddmmmyy, strike_int, opt_type):
+    if df_scrip.empty:
+        return None, ""
+    sub = df_scrip[
+        (df_scrip["EXP_DDMMMYY"] == exp_ddmmmyy) &
+        (df_scrip["STRIKE_INT"] == int(strike_int)) &
+        (df_scrip["SEM_OPTION_TYPE"] == opt_type)
+    ]
+    if not sub.empty:
+        row = sub.iloc[0]
+        return int(row["SEM_SMST_SECURITY_ID"]), str(row["SEM_TRADING_SYMBOL"])
+    return None, ""
+
+def get_dhan_option_ltp(dhan_client, sec_id):
+    try:
+        res = dhan_client.ltp_data(securities={"NSE_FNO": [int(sec_id)]})
+        if res and res.get("status") == "success":
+            data = res.get("data", {}).get("data", {}).get("NSE_FNO", {})
+            item = data.get(str(sec_id)) or data.get(int(sec_id))
+            if item and "last_price" in item:
+                return float(item["last_price"])
+    except Exception:
+        pass
+    return 0.0
 
 def get_upcoming_expiry(target_weekday=3):
     today = datetime.now()
@@ -118,7 +121,7 @@ def fetch_yahoo_nifty_5m():
 st.sidebar.header("1. Trading Mode")
 mode = st.sidebar.radio(
     "Mode Chunein:",
-    ["🟢 Virtual Trade (Bina Login)", "🟡 Virtual Trade (Shoonya API)", "🔴 Main Live Trade (Real Money)"]
+    ["🟢 Virtual Trade (Bina Login)", "🟡 Virtual Trade (Dhan Live Price)", "🔴 Main Live Trade (Dhan Real Money)"]
 )
 
 st.sidebar.metric("Virtual Wallet", f"₹{st.session_state.v_bal:,.2f}")
@@ -134,24 +137,26 @@ nifty_pe = st.sidebar.number_input("Nifty PE Ratio", min_value=10.0, max_value=4
 manual_pcr = st.sidebar.number_input("Current Nifty PCR", min_value=0.3, max_value=2.5, value=1.05, step=0.05)
 
 st.sidebar.markdown("---")
-st.sidebar.header("3. Shoonya Login")
-uid = st.sidebar.text_input("User ID (Bina _U ke)").strip()
-pwd = st.sidebar.text_input("Password", type="password").strip()
-totp_k = st.sidebar.text_input("TOTP Secret Key (Poora 32-char code)", type="password").strip()
-vc = st.sidebar.text_input("Vendor Code (UserID_U)").strip()
-akey = st.sidebar.text_input("API Key (Secret Code)", type="password").strip()
+st.sidebar.header("3. Dhan API Login")
+dhan_cid = st.sidebar.text_input("Dhan Client ID").strip()
+dhan_token = st.sidebar.text_input("Dhan Access Token", type="password").strip()
 
-if st.sidebar.button("Login to Shoonya", type="primary"):
-    if not uid or not pwd or not totp_k or not vc or not akey:
-        st.session_state.login_msg = "⚠️ Saare 5 boxes bharein!"
+if st.sidebar.button("Connect to Dhan", type="primary"):
+    if not DHAN_OK:
+        st.session_state.login_msg = "❌ dhanhq library load nahi hui."
+    elif not dhan_cid or not dhan_token:
+        st.session_state.login_msg = "⚠️ Client ID aur Access Token dono bharein!"
     else:
         try:
-            res = direct_shoonya_login(uid, pwd, totp_k, vc, akey)
-            if res.get("stat") == "Ok":
-                st.session_state.api = res["api"]
-                st.session_state.login_msg = f"✅ Login Successful! Welcome {res.get('uname', uid)}"
+            dhan_client = dhanhq(dhan_cid, dhan_token)
+            funds = dhan_client.get_fund_limits()
+            if funds and funds.get("status") == "success":
+                avail_bal = funds.get("data", {}).get("availabelBalance", 0.0)
+                st.session_state.dhan = dhan_client
+                st.session_state.login_msg = f"✅ Dhan Connected! Margin: ₹{float(avail_bal):,.2f}"
             else:
-                st.session_state.login_msg = f"❌ Login Failed: {res.get('emsg', res)}"
+                err_detail = funds.get("remarks", funds) if isinstance(funds, dict) else str(funds)
+                st.session_state.login_msg = f"❌ Dhan Reject: {err_detail}"
         except Exception as e:
             st.session_state.login_msg = f"❌ Error: {str(e)}"
 
@@ -169,15 +174,9 @@ if st.session_state.last_alert:
     else:
         st.error(alert_text)
 
-# --- FETCH LIVE SPOT ---
+# --- FETCH LIVE SPOT & SCRIP MASTER ---
 spot_p, ema3_v, ema9_v = fetch_yahoo_nifty_5m()
-if st.session_state.api:
-    try:
-        q = st.session_state.api.get_quotes(exchange='NSE', token='26000')
-        if q and float(q.get('lp', 0)) > 0:
-            spot_p = float(q.get('lp'))
-    except Exception:
-        pass
+df_scrip = load_dhan_nifty_options()
 
 # --- TOP DASHBOARD ---
 default_exp_str = get_upcoming_expiry(3)
@@ -196,6 +195,13 @@ m2.metric("3 vs 9 EMA (5m)", f"{ema3_v} / {ema9_v}", delta="3 > 9 (Bull)" if ema
 m3.metric("Nifty OI PCR", f"{manual_pcr}", delta="Bull (>1.05)" if manual_pcr > 1.05 else ("Bear (<0.85)" if manual_pcr < 0.85 else "Neutral"))
 m4.metric("Nifty PE", f"{nifty_pe}")
 
+if ema3_v > ema9_v and manual_pcr >= 1.0:
+    st.success("🟢 **SIGNAL:** 3 EMA > 9 EMA + Bullish PCR ➡️ **Bull Put Spread (PE)**")
+elif ema3_v < ema9_v and manual_pcr <= 0.90:
+    st.error("🔴 **SIGNAL:** 3 EMA < 9 EMA + Bearish PCR ➡️ **Bear Call Spread (CE)**")
+else:
+    st.info("🟡 **SIGNAL:** Mixed / Neutral — Confirmation ka intezar karein.")
+
 st.markdown("---")
 
 # --- ORDER SETUP ---
@@ -209,13 +215,19 @@ qty = lots * 65
 
 c4, c5 = st.columns(2)
 if strategy == "Bull Put Spread (PE)":
-    opt = "P"
+    opt_code = "PE"
     buy_k = c4.number_input("1️⃣ BUY Hedge Strike (Lower PE)", value=atm_strike - 300, step=50)
     sell_k = c5.number_input("2️⃣ SELL Main Strike (Higher PE)", value=atm_strike - 100, step=50)
 else:
-    opt = "C"
+    opt_code = "CE"
     buy_k = c4.number_input("1️⃣ BUY Hedge Strike (Higher CE)", value=atm_strike + 300, step=50)
     sell_k = c5.number_input("2️⃣ SELL Main Strike (Lower CE)", value=atm_strike + 100, step=50)
+
+b_sec_id, b_dhan_sym = get_dhan_security_id(df_scrip, expiry, buy_k, opt_code)
+s_sec_id, s_dhan_sym = get_dhan_security_id(df_scrip, expiry, sell_k, opt_code)
+
+buy_sym_disp = b_dhan_sym if b_dhan_sym else f"NIFTY{expiry}{opt_code}{buy_k}"
+sell_sym_disp = s_dhan_sym if s_dhan_sym else f"NIFTY{expiry}{opt_code}{sell_k}"
 
 if mode == "🟢 Virtual Trade (Bina Login)":
     cp1, cp2 = st.columns(2)
@@ -226,22 +238,12 @@ ct1, ct2 = st.columns(2)
 target = ct1.number_input("Auto Target Profit (₹)", min_value=100, value=1500, step=100)
 sl = ct2.number_input("Auto Stop-Loss (₹)", min_value=100, value=1000, step=100)
 
-buy_sym = f"NIFTY{expiry}{opt}{buy_k}"
-sell_sym = f"NIFTY{expiry}{opt}{sell_k}"
-st.info(f"**Final Order:** 1️⃣ BUY `{buy_sym}` ➡️ 2️⃣ SELL `{sell_sym}` | Qty: `{qty}` | Target: `+₹{target}` | SL: `-₹{sl}`")
+st.info(
+    f"**Final Order:** 1️⃣ BUY `{buy_sym_disp}` (ID: `{b_sec_id}`) ➡️ "
+    f"2️⃣ SELL `{sell_sym_disp}` (ID: `{s_sec_id}`) | Qty: `{qty}` | Target: `+₹{target}` | SL: `-₹{sl}`"
+)
 
 strike_diff_ok = abs(sell_k - spot_p) <= 1000 and abs(buy_k - spot_p) <= 1200
-
-def get_shoonya_ltp(api, sym):
-    try:
-        s = api.searchscrip(exchange='NFO', searchtext=sym)
-        if s and s.get('values'):
-            tok = s['values'][0]['token']
-            q = api.get_quotes(exchange='NFO', token=tok)
-            return float(q.get('lp', 0.0)), tok
-    except Exception:
-        pass
-    return 0.0, None
 
 if st.button("🚀 Execute Spread", type="primary", use_container_width=True):
     if not strike_diff_ok:
@@ -259,44 +261,69 @@ if st.button("🚀 Execute Spread", type="primary", use_container_width=True):
                 st.session_state.positions.append({
                     "id": time.time(), "entry_time": entry_time, "trade_type": trade_type,
                     "mode": mode, "strategy": strategy,
-                    "b_sym": buy_sym, "b_tok": None, "b_in": b_entry_val, "b_curr": b_entry_val,
-                    "s_sym": sell_sym, "s_tok": None, "s_in": s_entry_val, "s_curr": s_entry_val,
+                    "b_sym": buy_sym_disp, "b_id": None, "b_in": b_entry_val, "b_curr": b_entry_val,
+                    "s_sym": sell_sym_disp, "s_id": None, "s_in": s_entry_val, "s_curr": s_entry_val,
                     "qty": qty, "margin": margin, "target": target, "sl": sl, "status": "OPEN"
                 })
                 st.rerun()
         else:
-            api = st.session_state.api
-            if not api:
-                st.error("Pehle sidebar se Shoonya login karein!")
+            dhan_client = st.session_state.dhan
+            if not dhan_client:
+                st.error("Pehle sidebar se Dhan API connect karein!")
+            elif not b_sec_id or not s_sec_id:
+                st.error(f"Dhan Scrip Master mein `{expiry}` ke strikes nahi mile. Expiry date check karein.")
             else:
-                b_ltp, b_tok = get_shoonya_ltp(api, buy_sym)
-                s_ltp, s_tok = get_shoonya_ltp(api, sell_sym)
+                b_ltp = get_dhan_option_ltp(dhan_client, b_sec_id)
+                s_ltp = get_dhan_option_ltp(dhan_client, s_sec_id)
                 if b_ltp == 0 or s_ltp == 0:
-                    st.error(f"Strike ka price nahi mila (`{buy_sym}` / `{sell_sym}`).")
-                elif mode == "🟡 Virtual Trade (Shoonya API)":
-                    st.session_state.v_bal -= margin
-                    st.session_state.positions.append({
-                        "id": time.time(), "entry_time": entry_time, "trade_type": trade_type,
-                        "mode": mode, "strategy": strategy,
-                        "b_sym": buy_sym, "b_tok": b_tok, "b_in": b_ltp, "b_curr": b_ltp,
-                        "s_sym": sell_sym, "s_tok": s_tok, "s_in": s_ltp, "s_curr": s_ltp,
-                        "qty": qty, "margin": margin, "target": target, "sl": sl, "status": "OPEN"
-                    })
-                    st.rerun()
+                    st.error("Dhan se Option LTP nahi mila (Check karein ki Dhan Data API active hai ya market khula hai).")
+                elif mode == "🟡 Virtual Trade (Dhan Live Price)":
+                    if st.session_state.v_bal < margin:
+                        st.error("Virtual balance kam hai!")
+                    else:
+                        st.session_state.v_bal -= margin
+                        st.session_state.positions.append({
+                            "id": time.time(), "entry_time": entry_time, "trade_type": trade_type,
+                            "mode": mode, "strategy": strategy,
+                            "b_sym": buy_sym_disp, "b_id": b_sec_id, "b_in": b_ltp, "b_curr": b_ltp,
+                            "s_sym": sell_sym_disp, "s_id": s_sec_id, "s_in": s_ltp, "s_curr": s_ltp,
+                            "qty": qty, "margin": margin, "target": target, "sl": sl, "status": "OPEN"
+                        })
+                        st.rerun()
                 else:
-                    b_ord = api.place_order('B', 'M', 'NFO', buy_sym, qty, 0, 'MKT', 0, retention='DAY')
-                    if b_ord and b_ord.get('stat') == 'Ok':
+                    b_ord = dhan_client.place_order(
+                        security_id=str(b_sec_id),
+                        exchange_segment=dhan_client.NSE_FNO,
+                        transaction_type=dhan_client.BUY,
+                        quantity=int(qty),
+                        order_type=dhan_client.MARKET,
+                        product_type=dhan_client.MARGIN,
+                        price=0
+                    )
+                    if b_ord and b_ord.get("status") == "success":
                         time.sleep(1)
-                        s_ord = api.place_order('S', 'M', 'NFO', sell_sym, qty, 0, 'MKT', 0, retention='DAY')
-                        if s_ord and s_ord.get('stat') == 'Ok':
+                        s_ord = dhan_client.place_order(
+                            security_id=str(s_sec_id),
+                            exchange_segment=dhan_client.NSE_FNO,
+                            transaction_type=dhan_client.SELL,
+                            quantity=int(qty),
+                            order_type=dhan_client.MARKET,
+                            product_type=dhan_client.MARGIN,
+                            price=0
+                        )
+                        if s_ord and s_ord.get("status") == "success":
                             st.session_state.positions.append({
                                 "id": time.time(), "entry_time": entry_time, "trade_type": trade_type,
                                 "mode": mode, "strategy": strategy,
-                                "b_sym": buy_sym, "b_tok": b_tok, "b_in": b_ltp, "b_curr": b_ltp,
-                                "s_sym": sell_sym, "s_tok": s_tok, "s_in": s_ltp, "s_curr": s_ltp,
+                                "b_sym": buy_sym_disp, "b_id": b_sec_id, "b_in": b_ltp, "b_curr": b_ltp,
+                                "s_sym": sell_sym_disp, "s_id": s_sec_id, "s_in": s_ltp, "s_curr": s_ltp,
                                 "qty": qty, "margin": margin, "target": target, "sl": sl, "status": "OPEN"
                             })
                             st.rerun()
+                        else:
+                            st.error(f"❌ Sell Leg Fail hua (Dhan app check karein): {s_ord}")
+                    else:
+                        st.error(f"❌ Buy Hedge Order Reject hua: {b_ord}")
 
 # --- LIVE RUNNING POSITIONS ---
 st.markdown("---")
@@ -313,9 +340,11 @@ for p in open_pos:
         p['s_curr'] = max(2.0, round(p['s_curr'] + random.uniform(-4.0, 3.8), 2))
         cb, cs = p['b_curr'], p['s_curr']
     else:
-        api = st.session_state.api
-        cb = float(api.get_quotes('NFO', p['b_tok']).get('lp', p['b_in'])) if api else p['b_in']
-        cs = float(api.get_quotes('NFO', p['s_tok']).get('lp', p['s_in'])) if api else p['s_in']
+        dhan_client = st.session_state.dhan
+        cb = get_dhan_option_ltp(dhan_client, p['b_id']) if dhan_client else p['b_in']
+        cs = get_dhan_option_ltp(dhan_client, p['s_id']) if dhan_client else p['s_in']
+        if cb == 0: cb = p['b_in']
+        if cs == 0: cs = p['s_in']
 
     pnl = round(((cb - p['b_in']) + (p['s_in'] - cs)) * p['qty'], 2)
 
@@ -349,10 +378,11 @@ for p in open_pos:
     if hit_target or hit_sl or manual_exit:
         reason = "TARGET HIT 🎯" if hit_target else ("STOP LOSS HIT 🛑" if hit_sl else "MANUAL EXIT ✋")
 
-        if p['mode'] == "🔴 Main Live Trade (Real Money)" and st.session_state.api:
-            st.session_state.api.place_order('B', 'M', 'NFO', p['s_sym'], p['qty'], 0, 'MKT', 0, retention='DAY')
+        if p['mode'] == "🔴 Main Live Trade (Dhan Real Money)" and st.session_state.dhan:
+            dc = st.session_state.dhan
+            dc.place_order(str(p['s_id']), dc.NSE_FNO, dc.BUY, int(p['qty']), dc.MARKET, dc.MARGIN, 0)
             time.sleep(0.5)
-            st.session_state.api.place_order('S', 'M', 'NFO', p['b_sym'], p['qty'], 0, 'MKT', 0, retention='DAY')
+            dc.place_order(str(p['b_id']), dc.NSE_FNO, dc.SELL, int(p['qty']), dc.MARKET, dc.MARGIN, 0)
         else:
             st.session_state.v_bal += (p['margin'] + pnl)
 
