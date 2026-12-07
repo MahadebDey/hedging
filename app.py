@@ -2,12 +2,15 @@ import streamlit as st
 import pyotp
 import time
 import random
+import os
 import pandas as pd
 import yfinance as yf
 from datetime import datetime, timedelta
 
 st.set_page_config(page_title="Nifty Spread Pro", layout="wide")
-st.title("⚡ Nifty Spread Executor (Auto Live Strikes & Expiry)")
+st.title("⚡ Nifty Spread Executor (Live P&L + Permanent Trade Record)")
+
+HISTORY_FILE = "trade_history.csv"
 
 try:
     from NorenRestApiPy.NorenApi import NorenApi
@@ -21,19 +24,43 @@ class ShoonyaApiPy(NorenApi if API_OK else object):
             NorenApi.__init__(self, host='https://api.shoonya.com/NorenWClientTP/',
                               websocket='wss://api.shoonya.com/NorenWClientWSTP/')
 
-for key, val in [('api', None), ('v_bal', 100000.0), ('positions', []), ('logs', []), ('login_msg', '')]:
+# --- PERSISTENT HISTORY HELPERS ---
+def load_history():
+    if os.path.exists(HISTORY_FILE):
+        try:
+            return pd.read_csv(HISTORY_FILE).to_dict(orient="records")
+        except Exception:
+            return []
+    return []
+
+def save_trade_record(record):
+    df_new = pd.DataFrame([record])
+    if os.path.exists(HISTORY_FILE):
+        df_old = pd.read_csv(HISTORY_FILE)
+        df_all = pd.concat([df_new, df_old], ignore_index=True)
+    else:
+        df_all = df_new
+    df_all.to_csv(HISTORY_FILE, index=False)
+
+# Session States
+for key, val in [
+    ('api', None),
+    ('v_bal', 100000.0),
+    ('positions', []),
+    ('login_msg', ''),
+    ('last_alert', None)
+]:
     if key not in st.session_state:
         st.session_state[key] = val
 
 # --- AUTO CURRENT EXPIRY CALCULATOR ---
 def get_upcoming_expiry(target_weekday=3):
-    """Aaj ki date se aane wali agli weekly expiry (DDMMMYY) nikalta hai (3=Thursday, 1=Tuesday)"""
     today = datetime.now()
     days_ahead = (target_weekday - today.weekday()) % 7
     if days_ahead == 0 and today.hour >= 15 and today.minute >= 30:
         days_ahead = 7
     next_exp = today + timedelta(days=days_ahead)
-    return next_exp.strftime("%d%b%y").upper(), next_exp.date()
+    return next_exp.strftime("%d%b%y").upper()
 
 # --- YAHOO FINANCE NIFTY 5-MIN DATA ---
 @st.cache_data(ttl=60)
@@ -54,14 +81,14 @@ def fetch_yahoo_nifty_5m():
 st.sidebar.header("1. Trading Mode")
 mode = st.sidebar.radio(
     "Mode Chunein:",
-    ["🟢 Virtual Trade (Bina Login)", "🟡 Virtual Trade (Shoonya API)", "🔴 Live Trade (Shoonya Real Money)"]
+    ["🟢 Virtual Trade (Bina Login)", "🟡 Virtual Trade (Shoonya API)", "🔴 Main Live Trade (Real Money)"]
 )
 
 st.sidebar.metric("Virtual Wallet", f"₹{st.session_state.v_bal:,.2f}")
-if st.sidebar.button("Reset Wallet (₹1L)"):
+if st.sidebar.button("Reset Virtual Wallet (₹1L)"):
     st.session_state.v_bal = 100000.0
     st.session_state.positions = []
-    st.session_state.logs = []
+    st.session_state.last_alert = None
     st.rerun()
 
 st.sidebar.markdown("---")
@@ -97,7 +124,15 @@ if st.sidebar.button("Login to Shoonya"):
 if st.session_state.login_msg:
     st.sidebar.info(st.session_state.login_msg)
 
-# --- FETCH LIVE SPOT FIRST ---
+# --- LAST CLOSED TRADE ALERT BANNER (STAYS VISIBLE) ---
+if st.session_state.last_alert:
+    alert_type, alert_text = st.session_state.last_alert
+    if alert_type == "PROFIT":
+        st.success(alert_text)
+    else:
+        st.error(alert_text)
+
+# --- FETCH LIVE SPOT ---
 spot_p, ema3_v, ema9_v = fetch_yahoo_nifty_5m()
 if st.session_state.api:
     try:
@@ -108,9 +143,9 @@ if st.session_state.api:
         pass
 
 # --- TOP DASHBOARD ---
-default_exp_str, _ = get_upcoming_expiry(3)  # Current week expiry auto-calculated
+default_exp_str = get_upcoming_expiry(3)
 col_exp, col_btn = st.columns([2, 1])
-expiry = col_exp.text_input("Current Expiry Date (DDMMMYY - Zaroor Check Karein)", value=default_exp_str).upper().strip()
+expiry = col_exp.text_input("Current Expiry Date (DDMMMYY)", value=default_exp_str).upper().strip()
 with col_btn:
     st.write("")
     st.write("")
@@ -124,16 +159,9 @@ m2.metric("3 vs 9 EMA (5m)", f"{ema3_v} / {ema9_v}", delta="3 > 9 (Bull)" if ema
 m3.metric("Nifty OI PCR", f"{manual_pcr}", delta="Bull (>1.05)" if manual_pcr > 1.05 else ("Bear (<0.85)" if manual_pcr < 0.85 else "Neutral"))
 m4.metric("Nifty PE", f"{nifty_pe}")
 
-if ema3_v > ema9_v and manual_pcr >= 1.0:
-    st.success("🟢 **SIGNAL:** 3 EMA > 9 EMA + Bullish PCR ➡️ **Bull Put Spread (PE)**")
-elif ema3_v < ema9_v and manual_pcr <= 0.90:
-    st.error("🔴 **SIGNAL:** 3 EMA < 9 EMA + Bearish PCR ➡️ **Bear Call Spread (CE)**")
-else:
-    st.info("🟡 **SIGNAL:** Mixed / Neutral — Confirmation ka intezar karein.")
-
 st.markdown("---")
 
-# --- ORDER SETUP WITH AUTO ATM-BASED STRIKES ---
+# --- ORDER SETUP ---
 atm_strike = int(round(spot_p / 50.0) * 50)
 st.subheader(f"🎯 Spread Order Setup (Live ATM: {atm_strike} | Lot Size: 65)")
 
@@ -145,18 +173,12 @@ qty = lots * 65
 c4, c5 = st.columns(2)
 if strategy == "Bull Put Spread (PE)":
     opt = "P"
-    # Auto OTM strikes based on live Nifty Spot
-    default_sell_pe = atm_strike - 100
-    default_buy_pe = atm_strike - 300
-    buy_k = c4.number_input("1️⃣ BUY Hedge Strike (Lower PE)", value=default_buy_pe, step=50)
-    sell_k = c5.number_input("2️⃣ SELL Main Strike (Higher PE)", value=default_sell_pe, step=50)
+    buy_k = c4.number_input("1️⃣ BUY Hedge Strike (Lower PE)", value=atm_strike - 300, step=50)
+    sell_k = c5.number_input("2️⃣ SELL Main Strike (Higher PE)", value=atm_strike - 100, step=50)
 else:
     opt = "C"
-    # Auto OTM strikes based on live Nifty Spot
-    default_sell_ce = atm_strike + 100
-    default_buy_ce = atm_strike + 300
-    buy_k = c4.number_input("1️⃣ BUY Hedge Strike (Higher CE)", value=default_buy_ce, step=50)
-    sell_k = c5.number_input("2️⃣ SELL Main Strike (Lower CE)", value=default_sell_ce, step=50)
+    buy_k = c4.number_input("1️⃣ BUY Hedge Strike (Higher CE)", value=atm_strike + 300, step=50)
+    sell_k = c5.number_input("2️⃣ SELL Main Strike (Lower CE)", value=atm_strike + 100, step=50)
 
 if mode == "🟢 Virtual Trade (Bina Login)":
     cp1, cp2 = st.columns(2)
@@ -171,10 +193,7 @@ buy_sym = f"NIFTY{expiry}{opt}{buy_k}"
 sell_sym = f"NIFTY{expiry}{opt}{sell_k}"
 st.info(f"**Final Order:** 1️⃣ BUY `{buy_sym}` ➡️ 2️⃣ SELL `{sell_sym}` | Qty: `{qty}` | Target: `+₹{target}` | SL: `-₹{sl}`")
 
-# Safety validation
 strike_diff_ok = abs(sell_k - spot_p) <= 1000 and abs(buy_k - spot_p) <= 1200
-if not strike_diff_ok:
-    st.error(f"⚠️ Warning: Aapke strikes ({buy_k} / {sell_k}) live Nifty Spot ({spot_p}) se bahut door hain!")
 
 def get_shoonya_ltp(api, sym):
     try:
@@ -189,21 +208,25 @@ def get_shoonya_ltp(api, sym):
 
 if st.button("🚀 Execute Spread", type="primary", use_container_width=True):
     if not strike_diff_ok:
-        st.error("❌ Galat strike range ke karan order roka gaya hai. Live Spot ke paas ke strikes chunein.")
+        st.error("❌ Galat strike range ke karan order roka gaya hai.")
     else:
         margin = lots * 50000
+        entry_time = datetime.now().strftime("%d-%b %H:%M:%S")
+        trade_type = "Virtual" if "Virtual" in mode else "Main Live"
+
         if mode == "🟢 Virtual Trade (Bina Login)":
             if st.session_state.v_bal < margin:
                 st.error("Virtual balance kam hai!")
             else:
                 st.session_state.v_bal -= margin
                 st.session_state.positions.append({
-                    "id": time.time(), "mode": mode, "strategy": strategy,
+                    "id": time.time(), "entry_time": entry_time, "trade_type": trade_type,
+                    "mode": mode, "strategy": strategy,
                     "b_sym": buy_sym, "b_tok": None, "b_in": b_entry_val, "b_curr": b_entry_val,
                     "s_sym": sell_sym, "s_tok": None, "s_in": s_entry_val, "s_curr": s_entry_val,
                     "qty": qty, "margin": margin, "target": target, "sl": sl, "status": "OPEN"
                 })
-                st.success(f"🟢 Virtual Trade Executed: {buy_sym} & {sell_sym}")
+                st.rerun()
         else:
             api = st.session_state.api
             if not api:
@@ -212,16 +235,17 @@ if st.button("🚀 Execute Spread", type="primary", use_container_width=True):
                 b_ltp, b_tok = get_shoonya_ltp(api, buy_sym)
                 s_ltp, s_tok = get_shoonya_ltp(api, sell_sym)
                 if b_ltp == 0 or s_ltp == 0:
-                    st.error(f"Strike ka price nahi mila (`{buy_sym}` / `{sell_sym}`). Expiry date (DDMMMYY) check karein.")
+                    st.error(f"Strike ka price nahi mila (`{buy_sym}` / `{sell_sym}`).")
                 elif mode == "🟡 Virtual Trade (Shoonya API)":
                     st.session_state.v_bal -= margin
                     st.session_state.positions.append({
-                        "id": time.time(), "mode": mode, "strategy": strategy,
+                        "id": time.time(), "entry_time": entry_time, "trade_type": trade_type,
+                        "mode": mode, "strategy": strategy,
                         "b_sym": buy_sym, "b_tok": b_tok, "b_in": b_ltp, "b_curr": b_ltp,
                         "s_sym": sell_sym, "s_tok": s_tok, "s_in": s_ltp, "s_curr": s_ltp,
                         "qty": qty, "margin": margin, "target": target, "sl": sl, "status": "OPEN"
                     })
-                    st.success("🟡 Virtual Trade Executed!")
+                    st.rerun()
                 else:
                     b_ord = api.place_order('B', 'M', 'NFO', buy_sym, qty, 0, 'MKT', 0, retention='DAY')
                     if b_ord and b_ord.get('stat') == 'Ok':
@@ -229,19 +253,24 @@ if st.button("🚀 Execute Spread", type="primary", use_container_width=True):
                         s_ord = api.place_order('S', 'M', 'NFO', sell_sym, qty, 0, 'MKT', 0, retention='DAY')
                         if s_ord and s_ord.get('stat') == 'Ok':
                             st.session_state.positions.append({
-                                "id": time.time(), "mode": mode, "strategy": strategy,
+                                "id": time.time(), "entry_time": entry_time, "trade_type": trade_type,
+                                "mode": mode, "strategy": strategy,
                                 "b_sym": buy_sym, "b_tok": b_tok, "b_in": b_ltp, "b_curr": b_ltp,
                                 "s_sym": sell_sym, "s_tok": s_tok, "s_in": s_ltp, "s_curr": s_ltp,
                                 "qty": qty, "margin": margin, "target": target, "sl": sl, "status": "OPEN"
                             })
-                            st.success("🔴 Live Spread Executed!")
+                            st.rerun()
 
-# --- MONITOR ---
+# --- LIVE RUNNING POSITIONS WITH GREEN / RED P&L ---
 st.markdown("---")
+st.subheader("📊 Live Running Positions")
 auto_mon = st.toggle("🔄 Auto Target/SL Monitor (3s)", value=True)
 open_pos = [p for p in st.session_state.positions if p['status'] == 'OPEN']
 
-for p in open_pos:
+if not open_pos:
+    st.caption("Abhi koi active trade nahi chal raha hai.")
+
+for idx, p in enumerate(open_pos):
     if p['mode'] == "🟢 Virtual Trade (Bina Login)":
         p['b_curr'] = max(1.0, round(p['b_curr'] + random.uniform(-2.5, 2.5), 2))
         p['s_curr'] = max(2.0, round(p['s_curr'] + random.uniform(-4.0, 3.8), 2))
@@ -251,26 +280,127 @@ for p in open_pos:
         cb = float(api.get_quotes('NFO', p['b_tok']).get('lp', p['b_in'])) if api else p['b_in']
         cs = float(api.get_quotes('NFO', p['s_tok']).get('lp', p['s_in'])) if api else p['s_in']
 
-    pnl = ((cb - p['b_in']) + (p['s_in'] - cs)) * p['qty']
+    pnl = round(((cb - p['b_in']) + (p['s_in'] - cs)) * p['qty'], 2)
 
-    if pnl >= p['target'] or pnl <= -p['sl']:
-        reason = "TARGET_HIT 🎯" if pnl >= p['target'] else "SL_HIT 🛑"
-        if p['mode'] == "🔴 Live Trade (Shoonya Real Money)" and st.session_state.api:
+    # Colour Box for Running P&L (+ Green / - Red)
+    if pnl >= 0:
+        pnl_color = "#00C853"
+        bg_color = "rgba(0, 200, 83, 0.12)"
+        pnl_str = f"+₹{pnl:,.2f}"
+    else:
+        pnl_color = "#FF1744"
+        bg_color = "rgba(255, 23, 68, 0.12)"
+        pnl_str = f"-₹{abs(pnl):,.2f}"
+
+    st.markdown(
+        f"""
+        <div style="border: 2px solid {pnl_color}; background-color: {bg_color}; padding: 14px; border-radius: 10px; margin-bottom: 10px;">
+            <div style="display: flex; justify-content: space-between; align-items: center;">
+                <div>
+                    <strong style="font-size: 16px;">[{p['trade_type']}] {p['strategy']}</strong><br>
+                    <span style="font-size: 14px;">BUY <code>{p['b_sym']}</code> @ ₹{p['b_in']} (Now: ₹{cb}) | SELL <code>{p['s_sym']}</code> @ ₹{p['s_in']} (Now: ₹{cs})</span><br>
+                    <span style="font-size: 13px; color: gray;">Target: +₹{p['target']} | SL: -₹{p['sl']} | Entry: {p['entry_time']}</span>
+                </div>
+                <div style="font-size: 26px; font-weight: bold; color: {pnl_color};">
+                    {pnl_str}
+                </div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+
+    # Manual Exit Button + Auto Target/SL Check
+    manual_exit = st.button(f"🛑 Manual Exit ({p['s_sym']})", key=f"exit_{p['id']}")
+    hit_target = pnl >= p['target']
+    hit_sl = pnl <= -p['sl']
+
+    if hit_target or hit_sl or manual_exit:
+        if hit_target:
+            reason = "TARGET HIT 🎯"
+        elif hit_sl:
+            reason = "STOP LOSS HIT 🛑"
+        else:
+            reason = "MANUAL EXIT ✋"
+
+        if p['mode'] == "🔴 Main Live Trade (Real Money)" and st.session_state.api:
             st.session_state.api.place_order('B', 'M', 'NFO', p['s_sym'], p['qty'], 0, 'MKT', 0, retention='DAY')
             time.sleep(0.5)
             st.session_state.api.place_order('S', 'M', 'NFO', p['b_sym'], p['qty'], 0, 'MKT', 0, retention='DAY')
         else:
             st.session_state.v_bal += (p['margin'] + pnl)
-        p['status'] = 'CLOSED'
-        st.session_state.logs.append({"Strategy": p['strategy'], "Mode": p['mode'], "Reason": reason, "P&L": round(pnl, 2)})
-        st.rerun()
 
-    st.write(f"**{p['strategy']}** | BUY `{p['b_sym']}`: ₹{cb} | SELL `{p['s_sym']}`: ₹{cs} | **MTM P&L: ₹{pnl:,.2f}**")
+        p['status'] = 'CLOSED'
+        exit_time = datetime.now().strftime("%d-%b %H:%M:%S")
+        outcome = "PROFIT" if pnl >= 0 else "LOSS"
+        formatted_pnl = f"+₹{pnl:,.2f}" if pnl >= 0 else f"-₹{abs(pnl):,.2f}"
+
+        record = {
+            "Entry Time": p['entry_time'],
+            "Exit Time": exit_time,
+            "Type": p['trade_type'],
+            "Strategy": p['strategy'],
+            "Strikes": f"B:{p['b_sym']} / S:{p['s_sym']}",
+            "Exit Reason": reason,
+            "Result": outcome,
+            "Net P&L (₹)": pnl,
+            "Display P&L": formatted_pnl
+        }
+        save_trade_record(record)
+        st.session_state.last_alert = (
+            outcome,
+            f"🔔 [{p['trade_type']}] {p['strategy']} CLOSED — Reason: {reason} | Final P&L: {formatted_pnl}"
+        )
+        st.rerun()
 
 if open_pos and auto_mon:
     time.sleep(3)
     st.rerun()
 
-if st.session_state.logs:
-    st.subheader("📜 Closed Trades")
-    st.table(st.session_state.logs)
+# --- PERMANENT RECORD: VIRTUAL VS MAIN TRADE HISTORY ---
+st.markdown("---")
+st.subheader("📜 Complete Trade Record (Virtual + Main Live History)")
+
+history_list = load_history()
+if history_list:
+    df_hist = pd.DataFrame(history_list)
+
+    # Separate Totals for Virtual vs Main Live
+    virt_pnl = df_hist[df_hist["Type"] == "Virtual"]["Net P&L (₹)"].sum()
+    main_pnl = df_hist[df_hist["Type"] == "Main Live"]["Net P&L (₹)"].sum()
+
+    s1, s2, s3 = st.columns(3)
+    s1.metric(
+        "🟡 Virtual Trade Total P&L",
+        f"+₹{virt_pnl:,.2f}" if virt_pnl >= 0 else f"-₹{abs(virt_pnl):,.2f}",
+        delta="Overall Profit" if virt_pnl >= 0 else "Overall Loss",
+        delta_color="normal"
+    )
+    s2.metric(
+        "🔴 Main Live Trade Total P&L",
+        f"+₹{main_pnl:,.2f}" if main_pnl >= 0 else f"-₹{abs(main_pnl):,.2f}",
+        delta="Overall Profit" if main_pnl >= 0 else "Overall Loss",
+        delta_color="normal"
+    )
+    s3.metric("Total Closed Trades", len(df_hist))
+
+    # Color-coded styling function for table
+    def color_pnl_cell(val):
+        if isinstance(val, str):
+            if val.startswith("+") or val == "PROFIT":
+                return "color: #00C853; font-weight: bold;"
+            elif val.startswith("-") or val == "LOSS":
+                return "color: #FF1744; font-weight: bold;"
+        return ""
+
+    display_cols = ["Entry Time", "Exit Time", "Type", "Strategy", "Strikes", "Exit Reason", "Result", "Display P&L"]
+    styled_df = df_hist[display_cols].style.map(color_pnl_cell, subset=["Result", "Display P&L"])
+    st.dataframe(styled_df, use_container_width=True, hide_index=True)
+
+    if st.button("🗑️ Clear Trade History"):
+        if os.path.exists(HISTORY_FILE):
+            os.remove(HISTORY_FILE)
+        st.session_state.last_alert = None
+        st.rerun()
+else:
+    st.info("Abhi tak koi closed trade record nahi hai. Trade close hote hi yahan Green/Red record save ho jayega.")
