@@ -14,10 +14,23 @@ HISTORY_FILE = "trade_history.csv"
 
 try:
     from dhanhq import dhanhq
+    try:
+        from dhanhq import DhanContext
+        DHAN_V2 = True
+    except ImportError:
+        DHAN_V2 = False
     DHAN_OK = True
 except Exception as e:
     DHAN_OK = False
+    DHAN_V2 = False
     st.error(f"Dhan Library Error: {e}")
+
+def create_dhan_client(client_id, access_token):
+    """dhanhq v2.x (DhanContext) aur v1.x dono ko support karta hai"""
+    if DHAN_V2:
+        ctx = DhanContext(str(client_id).strip(), str(access_token).strip())
+        return dhanhq(ctx)
+    return dhanhq(str(client_id).strip(), str(access_token).strip())
 
 # --- PERSISTENT HISTORY HELPERS ---
 def load_history():
@@ -115,7 +128,7 @@ def fetch_yahoo_nifty_5m():
             return spot, ema3, ema9
     except Exception:
         pass
-    return 25750.0, 25750.0, 25750.0
+    return 25845.0, 25845.0, 25845.0
 
 # --- SIDEBAR ---
 st.sidebar.header("1. Trading Mode")
@@ -148,7 +161,7 @@ if st.sidebar.button("Connect to Dhan", type="primary"):
         st.session_state.login_msg = "⚠️ Client ID aur Access Token dono bharein!"
     else:
         try:
-            dhan_client = dhanhq(dhan_cid, dhan_token)
+            dhan_client = create_dhan_client(dhan_cid, dhan_token)
             funds = dhan_client.get_fund_limits()
             if funds and funds.get("status") == "success":
                 avail_bal = funds.get("data", {}).get("availabelBalance", 0.0)
