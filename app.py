@@ -2,7 +2,7 @@ import streamlit as st
 import time
 import random
 import os
-import requests
+import json
 import pandas as pd
 import yfinance as yf
 from datetime import datetime, timedelta
@@ -10,7 +10,10 @@ from datetime import datetime, timedelta
 st.set_page_config(page_title="Nifty Spread Pro (Dhan Cloud)", layout="wide")
 st.title("⚡ Nifty Spread Executor (Dhan API + Live P&L + Permanent Record)")
 
+# --- PERMANENT CLIENT ID ---
+FIXED_CLIENT_ID = "1101101919"
 HISTORY_FILE = "trade_history.csv"
+CONFIG_FILE = "dhan_token_cache.json"
 
 try:
     from dhanhq import dhanhq
@@ -26,13 +29,28 @@ except Exception as e:
     st.error(f"Dhan Library Error: {e}")
 
 def create_dhan_client(client_id, access_token):
-    """dhanhq v2.x (DhanContext) aur v1.x dono ko support karta hai"""
     if DHAN_V2:
         ctx = DhanContext(str(client_id).strip(), str(access_token).strip())
         return dhanhq(ctx)
     return dhanhq(str(client_id).strip(), str(access_token).strip())
 
-# --- PERSISTENT HISTORY HELPERS ---
+# --- PERSISTENT 24H TOKEN STORAGE ---
+def load_saved_token():
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {"access_token": "", "saved_at": 0}
+
+def save_token_24h(access_token, saved_at=None):
+    if saved_at is None:
+        saved_at = time.time()
+    with open(CONFIG_FILE, "w") as f:
+        json.dump({"access_token": str(access_token).strip(), "saved_at": saved_at}, f)
+
+# --- PERSISTENT TRADE HISTORY ---
 def load_history():
     if os.path.exists(HISTORY_FILE):
         try:
@@ -60,6 +78,26 @@ for key, val in [
 ]:
     if key not in st.session_state:
         st.session_state[key] = val
+
+# --- AUTO-RECONNECT WITHIN 24 HOURS ---
+tok_data = load_saved_token()
+saved_tok = tok_data.get("access_token", "")
+saved_ts = float(tok_data.get("saved_at", 0))
+elapsed_sec = time.time() - saved_ts
+remaining_sec = max(0, (24 * 3600) - elapsed_sec)
+
+if st.session_state.dhan is None and DHAN_OK and saved_tok and remaining_sec > 0:
+    try:
+        dc_auto = create_dhan_client(FIXED_CLIENT_ID, saved_tok)
+        funds_auto = dc_auto.get_fund_limits()
+        if funds_auto and funds_auto.get("status") == "success":
+            avail_bal = funds_auto.get("data", {}).get("availabelBalance", 0.0)
+            st.session_state.dhan = dc_auto
+            hrs_left = int(remaining_sec // 3600)
+            mins_left = int((remaining_sec % 3600) // 60)
+            st.session_state.login_msg = f"✅ Auto-Connected! Margin: ₹{float(avail_bal):,.2f} (Valid: {hrs_left}h {mins_left}m)"
+    except Exception:
+        pass
 
 # --- DHAN SCRIP MASTER LOADER ---
 @st.cache_data(ttl=3600)
@@ -150,27 +188,43 @@ nifty_pe = st.sidebar.number_input("Nifty PE Ratio", min_value=10.0, max_value=4
 manual_pcr = st.sidebar.number_input("Current Nifty PCR", min_value=0.3, max_value=2.5, value=1.05, step=0.05)
 
 st.sidebar.markdown("---")
-st.sidebar.header("3. Dhan API Login")
-dhan_cid = st.sidebar.text_input("Dhan Client ID").strip()
-dhan_token = st.sidebar.text_input("Dhan Access Token", type="password").strip()
+st.sidebar.header("3. Dhan API Login (24h Auto-Save)")
+st.sidebar.info(f"🆔 **Fixed Client ID:** `{FIXED_CLIENT_ID}`")
 
-if st.sidebar.button("Connect to Dhan", type="primary"):
+dhan_token = st.sidebar.text_input(
+    "Dhan Access Token (24h Valid)",
+    value=saved_tok if remaining_sec > 0 else "",
+    type="password"
+).strip()
+
+if remaining_sec > 0 and saved_tok:
+    hrs_l = int(remaining_sec // 3600)
+    mins_l = int((remaining_sec % 3600) // 60)
+    st.sidebar.caption(f"⏳ Saved Token Validity: **{hrs_l} hr {mins_l} min** bachi hai")
+else:
+    st.sidebar.caption("⚠️ Naya Access Token daal kar Connect karein (24 ghante tak save rahega).")
+
+if st.sidebar.button("Connect & Save for 24 Hours", type="primary"):
     if not DHAN_OK:
         st.session_state.login_msg = "❌ dhanhq library load nahi hui."
-    elif not dhan_cid or not dhan_token:
-        st.session_state.login_msg = "⚠️ Client ID aur Access Token dono bharein!"
+    elif not dhan_token:
+        st.session_state.login_msg = "⚠️ Dhan Access Token paste karein!"
     else:
         try:
-            dhan_client = create_dhan_client(dhan_cid, dhan_token)
+            dhan_client = create_dhan_client(FIXED_CLIENT_ID, dhan_token)
             funds = dhan_client.get_fund_limits()
             if funds and funds.get("status") == "success":
                 avail_bal = funds.get("data", {}).get("availabelBalance", 0.0)
                 st.session_state.dhan = dhan_client
-                st.session_state.login_msg = f"✅ Dhan Connected! Margin: ₹{float(avail_bal):,.2f}"
+                save_token_24h(dhan_token, time.time())
+                st.session_state.login_msg = f"✅ Dhan Connected & Saved (24h)! Margin: ₹{float(avail_bal):,.2f}"
+                st.rerun()
             else:
+                save_token_24h("", 0)
                 err_detail = funds.get("remarks", funds) if isinstance(funds, dict) else str(funds)
                 st.session_state.login_msg = f"❌ Dhan Reject: {err_detail}"
         except Exception as e:
+            save_token_24h("", 0)
             st.session_state.login_msg = f"❌ Error: {str(e)}"
 
 if st.session_state.login_msg:
@@ -282,7 +336,7 @@ if st.button("🚀 Execute Spread", type="primary", use_container_width=True):
         else:
             dhan_client = st.session_state.dhan
             if not dhan_client:
-                st.error("Pehle sidebar se Dhan API connect karein!")
+                st.error("Pehle sidebar se Dhan Access Token daal kar Connect karein!")
             elif not b_sec_id or not s_sec_id:
                 st.error(f"Dhan Scrip Master mein `{expiry}` ke strikes nahi mile. Expiry date check karein.")
             else:
