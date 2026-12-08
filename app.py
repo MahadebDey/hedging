@@ -8,8 +8,8 @@ import pandas as pd
 import yfinance as yf
 from datetime import datetime, timedelta, time as dt_time
 
-st.set_page_config(page_title="Nifty Algo Spread Pro (Dhan)", layout="wide")
-st.title("⚡ Nifty Algo Spread Executor (Auto-Trade + Live Delta + Profit Lock)")
+st.set_page_config(page_title="Nifty Algo Spread Pro (Dhan Free API)", layout="wide")
+st.title("⚡ Nifty Algo Spread Executor (Free Dhan Trading API + Profit Lock)")
 
 # --- PERMANENT CLIENT ID & FILES ---
 FIXED_CLIENT_ID = "1101101919"
@@ -70,7 +70,6 @@ def save_trade_record(record):
     df_all.to_csv(HISTORY_FILE, index=False)
 
 def get_today_trade_count():
-    """Aaj ke din (DD-Mon) mein kitne trades ho chuke hain"""
     today_prefix = datetime.now().strftime("%d-%b")
     hist = load_history()
     closed_today = sum(1 for r in hist if str(r.get("Entry Time", "")).startswith(today_prefix))
@@ -186,62 +185,77 @@ def get_dhan_security_id(df_scrip, exp_ddmmmyy, strike_int, opt_type):
         return int(row["SEM_SMST_SECURITY_ID"]), str(row["SEM_TRADING_SYMBOL"])
     return None, ""
 
-def get_dhan_option_ltp(dhan_client, sec_id):
+# --- FREE TRADING API: POSITION BOOK & ORDER BOOK LIVE DATA ---
+def fetch_dhan_positions_snapshot(dhan_client):
+    """
+    Free Dhan Trading API (get_positions) se har open position ka
+    live LTP, buyAvg, sellAvg, netQty, aur unrealizedProfit nikalta hai.
+    """
+    pos_dict = {}
+    if not dhan_client:
+        return pos_dict
     try:
-        res = dhan_client.ltp_data(securities={"NSE_FNO": [int(sec_id)]})
+        res = dhan_client.get_positions()
         if res and res.get("status") == "success":
-            data = res.get("data", {}).get("data", {}).get("NSE_FNO", {})
-            item = data.get(str(sec_id)) or data.get(int(sec_id))
-            if item and "last_price" in item:
-                return float(item["last_price"])
+            items = res.get("data", [])
+            if isinstance(items, list):
+                for item in items:
+                    sid = str(item.get("securityId", "")).strip()
+                    if not sid:
+                        continue
+                    net_qty = int(item.get("netQty", 0) or 0)
+                    ltp = float(item.get("ltp", 0) or item.get("lastTradedPrice", 0) or 0)
+                    buy_avg = float(item.get("buyAvg", 0) or item.get("costPrice", 0) or 0)
+                    sell_avg = float(item.get("sellAvg", 0) or item.get("costPrice", 0) or 0)
+                    unrealized = float(item.get("unrealizedProfit", 0) or 0)
+                    sym = str(item.get("tradingSymbol", sid))
+                    pos_dict[sid] = {
+                        "securityId": sid,
+                        "tradingSymbol": sym,
+                        "netQty": net_qty,
+                        "ltp": ltp,
+                        "buyAvg": buy_avg,
+                        "sellAvg": sell_avg,
+                        "unrealizedProfit": unrealized
+                    }
     except Exception:
         pass
-    return 0.0
+    return pos_dict
 
-# --- LIVE OPTION CHAIN DELTA & STRIKE PICKER ---
+def get_executed_order_price(dhan_client, order_res, fallback_price=0.0):
+    """Order lagne ke baad Dhan Order Book se asli tradedPrice nikalta hai"""
+    try:
+        data = order_res.get("data", {}) if isinstance(order_res, dict) else {}
+        oid = data.get("orderId")
+        if oid:
+            for _ in range(3):
+                time.sleep(0.5)
+                od = dhan_client.get_order_by_id(oid)
+                if od and od.get("status") == "success":
+                    od_data = od.get("data", {})
+                    if isinstance(od_data, list) and od_data:
+                        od_data = od_data[0]
+                    tp = float(od_data.get("tradedPrice", 0) or od_data.get("price", 0) or 0)
+                    if tp > 0:
+                        return tp
+    except Exception:
+        pass
+    return fallback_price
+
+# --- DELTA CALCULATOR & STRIKE PICKER (WORKS WITHOUT DATA API) ---
 def estimate_delta_bs(spot, strike, opt_type, days_to_exp=3, iv=0.14):
     t = max(days_to_exp, 0.25) / 365.0
     d1 = (math.log(spot / strike) + (0.065 + 0.5 * iv * iv) * t) / (iv * math.sqrt(t))
     nd1 = 0.5 * (1.0 + math.erf(d1 / math.sqrt(2.0)))
     return round(nd1 if opt_type == "CE" else abs(nd1 - 1.0), 2)
 
-def fetch_dhan_option_chain_deltas(dhan_client, df_scrip, exp_ddmmmyy, spot_p, dte_days=3):
+def build_delta_map(spot_p, dte_days=3):
     delta_map = {}
-    exp_yyyy_mm_dd = None
-    if not df_scrip.empty:
-        match = df_scrip[df_scrip["EXP_DDMMMYY"] == exp_ddmmmyy]
-        if not match.empty:
-            exp_yyyy_mm_dd = match["EXP_YYYYMMDD"].iloc[0]
-
-    if dhan_client and exp_yyyy_mm_dd:
-        try:
-            oc = dhan_client.option_chain(
-                under_security_id=13,
-                under_exchange_segment="IDX_I",
-                expiry=exp_yyyy_mm_dd
-            )
-            if oc and oc.get("status") == "success":
-                oc_data = oc.get("data", {}).get("data", {}).get("oc", {})
-                for strike_str, legs in oc_data.items():
-                    k_int = int(float(strike_str))
-                    for otype in ["CE", "PE"]:
-                        leg = legs.get(otype.lower()) or legs.get(otype)
-                        if leg:
-                            greeks = leg.get("greeks", {})
-                            raw_delta = abs(float(greeks.get("delta", 0.0)))
-                            ltp_val = float(leg.get("last_price", 0.0))
-                            if raw_delta > 0:
-                                delta_map[(k_int, otype)] = {"delta": round(raw_delta, 2), "ltp": ltp_val}
-        except Exception:
-            pass
-
-    if not delta_map:
-        atm = int(round(spot_p / 50.0) * 50)
-        for k in range(atm - 1000, atm + 1050, 50):
-            for otype in ["CE", "PE"]:
-                d_est = estimate_delta_bs(spot_p, k, otype, days_to_exp=dte_days)
-                delta_map[(k, otype)] = {"delta": d_est, "ltp": 0.0}
-
+    atm = int(round(spot_p / 50.0) * 50)
+    for k in range(atm - 1000, atm + 1050, 50):
+        for otype in ["CE", "PE"]:
+            d_est = estimate_delta_bs(spot_p, k, otype, days_to_exp=dte_days)
+            delta_map[(k, otype)] = {"delta": d_est}
     return delta_map
 
 def pick_strikes_by_delta(delta_map, spot_p, opt_type, min_sell_delta=0.50, max_buy_delta=0.25):
@@ -278,7 +292,7 @@ def fetch_yahoo_nifty_5m():
         pass
     return 25845.0, 25845.0, 25845.0
 
-# --- CENTRAL ORDER EXECUTION HELPER (USED BY BOTH MANUAL & ALGO AUTO-TRADE) ---
+# --- CENTRAL ORDER EXECUTION HELPER ---
 def execute_spread_order(
     mode, strategy, expiry, buy_k, sell_k, opt_code,
     df_scrip, lots, target, sl, use_trail, trail_trigger, trail_lock_sl,
@@ -323,29 +337,14 @@ def execute_spread_order(
         st.session_state.positions.append(base_pos)
         return True, f"🟢 [{trigger_source}] Virtual Spread Executed: {buy_sym_disp} & {sell_sym_disp}"
 
+    # LIVE REAL MONEY ORDER VIA FREE DHAN TRADING API
     dhan_client = st.session_state.dhan
     if not dhan_client:
         return False, "Pehle sidebar se Dhan Access Token daal kar Connect karein!"
     if not b_sec_id or not s_sec_id:
         return False, f"Dhan Scrip Master mein `{expiry}` ke strikes nahi mile."
 
-    b_ltp = get_dhan_option_ltp(dhan_client, b_sec_id)
-    s_ltp = get_dhan_option_ltp(dhan_client, s_sec_id)
-    if b_ltp == 0 or s_ltp == 0:
-        return False, "Dhan se Option LTP nahi mila (Data API / Market hours check karein)."
-
-    if mode == "🟡 Virtual Trade (Dhan Live Price)":
-        if st.session_state.v_bal < margin:
-            return False, "Virtual balance kam hai!"
-        st.session_state.v_bal -= margin
-        base_pos.update({
-            "b_sym": buy_sym_disp, "b_id": b_sec_id, "b_in": b_ltp, "b_curr": b_ltp,
-            "s_sym": sell_sym_disp, "s_id": s_sec_id, "s_in": s_ltp, "s_curr": s_ltp
-        })
-        st.session_state.positions.append(base_pos)
-        return True, f"🟡 [{trigger_source}] Virtual Live-Price Spread Executed!"
-
-    # LIVE REAL MONEY ORDER: 1st BUY HEDGE -> 2nd SELL MAIN
+    # 1. BUY HEDGE FIRST
     b_ord = dhan_client.place_order(
         security_id=str(b_sec_id),
         exchange_segment=dhan_client.NSE_FNO,
@@ -356,7 +355,9 @@ def execute_spread_order(
         price=0
     )
     if b_ord and b_ord.get("status") == "success":
-        time.sleep(1)
+        b_exec_p = get_executed_order_price(dhan_client, b_ord, 0.0)
+        time.sleep(0.5)
+        # 2. SELL MAIN SECOND
         s_ord = dhan_client.place_order(
             security_id=str(s_sec_id),
             exchange_segment=dhan_client.NSE_FNO,
@@ -367,9 +368,19 @@ def execute_spread_order(
             price=0
         )
         if s_ord and s_ord.get("status") == "success":
+            s_exec_p = get_executed_order_price(dhan_client, s_ord, 0.0)
+            # Backup fetch from position book if order book tradedPrice took an extra second
+            if b_exec_p == 0 or s_exec_p == 0:
+                time.sleep(0.5)
+                snap = fetch_dhan_positions_snapshot(dhan_client)
+                if b_exec_p == 0:
+                    b_exec_p = snap.get(str(b_sec_id), {}).get("buyAvg", 0.0)
+                if s_exec_p == 0:
+                    s_exec_p = snap.get(str(s_sec_id), {}).get("sellAvg", 0.0)
+
             base_pos.update({
-                "b_sym": buy_sym_disp, "b_id": b_sec_id, "b_in": b_ltp, "b_curr": b_ltp,
-                "s_sym": sell_sym_disp, "s_id": s_sec_id, "s_in": s_ltp, "s_curr": s_ltp
+                "b_sym": buy_sym_disp, "b_id": str(b_sec_id), "b_in": b_exec_p, "b_curr": b_exec_p,
+                "s_sym": sell_sym_disp, "s_id": str(s_sec_id), "s_in": s_exec_p, "s_curr": s_exec_p
             })
             st.session_state.positions.append(base_pos)
             return True, f"🔴 [{trigger_source}] LIVE SPREAD EXECUTED!"
@@ -380,7 +391,7 @@ def execute_spread_order(
 st.sidebar.header("1. Trading Mode")
 mode = st.sidebar.radio(
     "Mode Chunein:",
-    ["🟢 Virtual Trade (Bina Login)", "🟡 Virtual Trade (Dhan Live Price)", "🔴 Main Live Trade (Dhan Real Money)"]
+    ["🟢 Virtual Trade (Bina Login)", "🔴 Main Live Trade (Dhan Free Trading API)"]
 )
 
 st.sidebar.metric("Virtual Wallet", f"₹{st.session_state.v_bal:,.2f}")
@@ -409,7 +420,7 @@ nifty_pe = st.sidebar.number_input("Nifty PE Ratio", min_value=10.0, max_value=4
 manual_pcr = st.sidebar.number_input("Current Nifty PCR", min_value=0.3, max_value=2.5, value=1.05, step=0.05)
 
 st.sidebar.markdown("---")
-st.sidebar.header("4. Dhan API Login (24h Auto-Save)")
+st.sidebar.header("4. Dhan Free Trading API (24h Save)")
 st.sidebar.info(f"🆔 **Fixed Client ID:** `{FIXED_CLIENT_ID}`")
 
 dhan_token = st.sidebar.text_input(
@@ -486,7 +497,7 @@ with col_btn:
         st.cache_data.clear()
         st.rerun()
 
-delta_map = fetch_dhan_option_chain_deltas(st.session_state.dhan, df_scrip, expiry, spot_p, dte_days=selected_dte)
+delta_map = build_delta_map(spot_p, dte_days=selected_dte)
 
 m1, m2, m3, m4 = st.columns(4)
 m1.metric("Nifty Spot (Live)", f"{spot_p:,.2f}")
@@ -494,7 +505,6 @@ m2.metric("3 vs 9 EMA (5m)", f"{ema3_v} / {ema9_v}", delta="3 > 9 (Bull)" if ema
 m3.metric("Nifty OI PCR", f"{manual_pcr}", delta="Bull" if manual_pcr >= bull_pcr_min else ("Bear" if manual_pcr <= bear_pcr_max else "Neutral"))
 m4.metric("Daily Trades", f"{today_trades_done} / {max_daily_trades}", delta="Algo ON" if algo_enabled else "Algo OFF")
 
-# Determine Live Signal
 algo_signal = None
 if ema3_v > ema9_v and manual_pcr >= bull_pcr_min:
     algo_signal = "Bull Put Spread (PE)"
@@ -616,13 +626,47 @@ if algo_enabled:
         else:
             st.error(f"🤖 Algo Auto-Entry Ruka: {msg}")
 
-# --- LIVE RUNNING POSITIONS ---
+# --- LIVE RUNNING POSITIONS (POWERED BY FREE DHAN get_positions) ---
 st.markdown("---")
-st.subheader("📊 Live Running Positions")
+col_pos_hdr, col_sync_btn = st.columns([2, 1])
+col_pos_hdr.subheader("📊 Live Running Positions (Free Dhan Position Book)")
+
+if col_sync_btn.button("🔄 Sync Open Spread from Dhan", use_container_width=True):
+    if not st.session_state.dhan:
+        st.error("Pehle Dhan connect karein!")
+    else:
+        snap = fetch_dhan_positions_snapshot(st.session_state.dhan)
+        long_legs = [v for v in snap.values() if v["netQty"] > 0 and "NIFTY" in v["tradingSymbol"]]
+        short_legs = [v for v in snap.values() if v["netQty"] < 0 and "NIFTY" in v["tradingSymbol"]]
+        if long_legs and short_legs:
+            ll, sl_item = long_legs[0], short_legs[0]
+            already_tracked = any(p["b_id"] == ll["securityId"] and p["s_id"] == sl_item["securityId"] for p in open_pos)
+            if not already_tracked:
+                sync_qty = abs(sl_item["netQty"])
+                st.session_state.positions.append({
+                    "id": time.time(),
+                    "entry_time": datetime.now().strftime("%d-%b %H:%M:%S"),
+                    "trade_type": "Main Live",
+                    "source": "DHAN SYNC",
+                    "mode": "🔴 Main Live Trade (Dhan Free Trading API)",
+                    "strategy": "Synced Nifty Spread",
+                    "b_sym": ll["tradingSymbol"], "b_id": ll["securityId"], "b_in": ll["buyAvg"], "b_curr": ll["ltp"],
+                    "s_sym": sl_item["tradingSymbol"], "s_id": sl_item["securityId"], "s_in": sl_item["sellAvg"], "s_curr": sl_item["ltp"],
+                    "qty": sync_qty, "margin": 50000, "target": target, "sl": sl,
+                    "use_trail": use_trail, "trail_trigger": trail_trigger, "trail_lock_sl": trail_lock_sl,
+                    "trail_locked": False, "status": "OPEN"
+                })
+                st.rerun()
+        else:
+            st.info("Dhan Position Book mein abhi koi active Nifty hedged spread nahi mila.")
+
 auto_mon = st.toggle("🔄 Auto Scanner & Target/SL Monitor (3s)", value=True)
 
 if not open_pos:
     st.caption("Abhi koi active trade nahi chal raha hai.")
+
+# Fetch live snapshot from Free Dhan get_positions() API once per cycle
+dhan_pos_snap = fetch_dhan_positions_snapshot(st.session_state.dhan) if (open_pos and st.session_state.dhan) else {}
 
 for p in open_pos:
     if p['mode'] == "🟢 Virtual Trade (Bina Login)":
@@ -630,11 +674,14 @@ for p in open_pos:
         p['s_curr'] = max(2.0, round(p['s_curr'] + random.uniform(-4.0, 3.8), 2))
         cb, cs = p['b_curr'], p['s_curr']
     else:
-        dhan_client = st.session_state.dhan
-        cb = get_dhan_option_ltp(dhan_client, p['b_id']) if dhan_client else p['b_in']
-        cs = get_dhan_option_ltp(dhan_client, p['s_id']) if dhan_client else p['s_in']
-        if cb == 0: cb = p['b_in']
-        if cs == 0: cs = p['s_in']
+        b_info = dhan_pos_snap.get(str(p['b_id']), {})
+        s_info = dhan_pos_snap.get(str(p['s_id']), {})
+        if p['b_in'] == 0 and b_info.get('buyAvg', 0) > 0:
+            p['b_in'] = b_info['buyAvg']
+        if p['s_in'] == 0 and s_info.get('sellAvg', 0) > 0:
+            p['s_in'] = s_info['sellAvg']
+        cb = b_info.get('ltp', 0.0) if b_info.get('ltp', 0.0) > 0 else p['b_in']
+        cs = s_info.get('ltp', 0.0) if s_info.get('ltp', 0.0) > 0 else p['s_in']
 
     pnl = round(((cb - p['b_in']) + (p['s_in'] - cs)) * p['qty'], 2)
 
@@ -688,8 +735,9 @@ for p in open_pos:
         else:
             reason = "MANUAL EXIT ✋"
 
-        if p['mode'] == "🔴 Main Live Trade (Dhan Real Money)" and st.session_state.dhan:
+        if p['mode'] != "🟢 Virtual Trade (Bina Login)" and st.session_state.dhan:
             dc = st.session_state.dhan
+            # Exit Short Leg First, Then Buy Hedge Leg
             dc.place_order(str(p['s_id']), dc.NSE_FNO, dc.BUY, int(p['qty']), dc.MARKET, dc.MARGIN, 0)
             time.sleep(0.5)
             dc.place_order(str(p['b_id']), dc.NSE_FNO, dc.SELL, int(p['qty']), dc.MARKET, dc.MARGIN, 0)
@@ -719,7 +767,6 @@ for p in open_pos:
         )
         st.rerun()
 
-# Keep auto-refresh running if a trade is open OR if Algo Auto-Trade is ON scanning the market
 if (open_pos or algo_enabled) and auto_mon:
     time.sleep(3)
     st.rerun()
